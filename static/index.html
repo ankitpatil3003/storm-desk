@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storm Desk</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --ink:#1d2433; --muted:#5b6475; --line:#dde2ea; --bg:#f6f7f9; --accent:#1f5fbf; --warn:#9a5b00; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
+  header, main { max-width:1200px; margin:0 auto; padding:0 20px; }
+  header { padding-top:24px; }
+  h1 { margin:0; font-size:26px; }
+  .sub { color:var(--muted); margin:4px 0 16px; }
+  form { display:flex; gap:8px; }
+  input[type=text] { flex:1; font-size:17px; padding:12px 14px; border:1px solid var(--line); border-radius:8px; }
+  button { font-size:16px; padding:12px 20px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:wait; }
+  .examples { margin:10px 0 0; display:flex; flex-wrap:wrap; gap:8px; }
+  .examples button { background:#fff; color:var(--accent); border:1px solid var(--line); padding:6px 12px; font-size:14px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin:16px 0; }
+  #answer { font-size:19px; font-weight:600; margin:0 0 6px; }
+  #answer.none { color:var(--warn); }
+  .how { color:var(--muted); font-size:13px; }
+  .sources { list-style:none; padding:0; margin:10px 0 0; }
+  .sources li { border-top:1px solid var(--line); padding:8px 0; }
+  .sources a { font-weight:600; color:var(--accent); cursor:pointer; }
+  .q { background:#fff3c4; padding:0 2px; border-radius:3px; }
+  .grid { display:grid; grid-template-columns: 1.2fr 1fr; gap:16px; align-items:start; }
+  @media (max-width: 900px) { .grid { grid-template-columns:1fr; } }
+  #map { height:480px; border-radius:10px; border:1px solid var(--line); }
+  .tablewrap { max-height:480px; overflow:auto; background:#fff; border:1px solid var(--line); border-radius:10px; }
+  table { border-collapse:collapse; width:100%; font-size:14px; }
+  th, td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { position:sticky; top:0; background:#eef1f6; }
+  tr { cursor:pointer; } tr:hover td, tr.sel td { background:#eef4ff; }
+  .muted { color:var(--muted); font-size:13px; }
+  dialog { max-width:720px; border:0; border-radius:12px; padding:22px; }
+  dialog::backdrop { background:rgba(0,0,0,.35); }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:2px 12px; font-size:14px; margin-top:10px; }
+  .kv b { color:var(--muted); font-weight:500; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Storm Desk</h1>
+  <p class="sub">Ask about 300 US storm reports from 2025. Every answer shows the exact words from the reports it relies on.</p>
+  <form id="f">
+    <input id="q" type="text" placeholder="e.g. How many people died in tornadoes?" aria-label="Your question" autofocus>
+    <button id="go">Ask</button>
+  </form>
+  <div class="examples" id="ex"></div>
+</header>
+<main>
+  <section class="card" id="result" hidden>
+    <p id="answer" aria-live="polite"></p>
+    <div class="how" id="how"></div>
+    <ul class="sources" id="sources"></ul>
+  </section>
+  <div class="grid">
+    <div>
+      <div class="muted" id="count" style="margin:0 0 6px">All reports</div>
+      <div class="tablewrap"><table><thead><tr><th>Report</th><th>Date</th><th>Where</th><th>Type</th><th>Summary</th></tr></thead><tbody id="rows"></tbody></table></div>
+    </div>
+    <div>
+      <div class="muted" id="nomap" style="margin:0 0 6px">&nbsp;</div>
+      <div id="map"></div>
+    </div>
+  </div>
+  <p class="muted" style="margin:20px 0 40px">Source: NOAA Storm Events Database (public domain). Numbers are counted by the app from the reports, not by an AI.</p>
+</main>
+<dialog id="dlg"><div id="dlgbody"></div><form method="dialog" style="text-align:right;margin-top:14px"><button>Close</button></form></dialog>
+<script>
+const EXAMPLES = ["How many tornado reports are there?", "What was the biggest hail?",
+  "How many people died in total?", "Show me reports where power lines were damaged in Texas",
+  "Which storm caused the most property damage?", "How many insurance claims were filed?"];
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let byId = {}, currentQuotes = {};
+
+const map = L.map("map").setView([39, -97], 4);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "&copy; OpenStreetMap" }).addTo(map);
+const pins = L.layerGroup().addTo(map), markers = {};
+
+function highlight(text, quotes) {
+  let html = esc(text);
+  for (const q of [...(quotes || [])].sort((a, b) => b.length - a.length)) {
+    const e = esc(q);
+    if (e && html.includes(e)) html = html.split(e).join(`<mark class="q">${e}</mark>`);
+  }
+  return html;
+}
+
+function openReport(id) {
+  const r = byId[id]; if (!r) return;
+  const facts = [["Type", r.event_type], ["Deaths", r.deaths], ["Injuries", r.injuries],
+    ["Property damage", r.property_damage_usd != null ? "$" + r.property_damage_usd.toLocaleString() : null],
+    ["Hail", r.hail_size_in != null ? r.hail_size_in + " in" : null], ["Wind", r.wind_speed_mph != null ? r.wind_speed_mph + " mph" : null],
+    ["Tornado rating", r.tornado_rating], ["Damaged", r.damaged.join(", ") || null]].filter(([, v]) => v != null);
+  $("dlgbody").innerHTML = `<h2 style="margin:0">${esc(r.id)} · ${esc(r.county)}, ${esc(r.state)}</h2>
+    <div class="muted">${esc(r.date)} ${esc(r.time)}${r.lat == null ? " · no map location in the data" : ""}</div>
+    <p>${highlight(r.text, currentQuotes[id])}</p>
+    ${currentQuotes[id]?.length ? '<p class="muted">Highlighted: the words this answer used.</p>' : ""}
+    <div class="kv">${facts.map(([k, v]) => `<b>${k}</b><span>${esc(v)}</span>`).join("")}</div>`;
+  $("dlg").showModal();
+}
+
+function select(id) {
+  document.querySelectorAll("tr.sel").forEach(t => t.classList.remove("sel"));
+  document.querySelector(`tr[data-id="${id}"]`)?.classList.add("sel");
+  if (markers[id]) { map.setView(markers[id].getLatLng(), 7); markers[id].openPopup(); }
+}
+
+function show(rows, label) {
+  rows.forEach(r => byId[r.id] = r);
+  $("count").textContent = label;
+  $("rows").innerHTML = rows.map(r => `<tr data-id="${esc(r.id)}"><td><a>${esc(r.id)}</a></td><td>${esc(r.date)}</td>
+    <td>${esc(r.county)}, ${esc(r.state)}</td><td>${esc(r.event_type || "—")}</td><td>${esc(r.summary || "")}</td></tr>`).join("");
+  pins.clearLayers(); for (const k in markers) delete markers[k];
+  const pts = [];
+  for (const r of rows) {
+    if (r.lat == null || r.lon == null) continue;  // no coordinates -> no pin
+    const m = L.circleMarker([r.lat, r.lon], { radius: 7, color: "#1f5fbf", fillOpacity: .7, weight: 1 })
+      .bindPopup(`<b>${esc(r.id)}</b> · ${esc(r.event_type || "")}<br>${esc(r.date)} · ${esc(r.county)}, ${esc(r.state)}<br>${esc(r.summary || "")}`)
+      .on("click", () => select(r.id)).addTo(pins);
+    markers[r.id] = m; pts.push([r.lat, r.lon]);
+  }
+  const missing = rows.length - pts.length;
+  $("nomap").textContent = missing ? `${missing} of ${rows.length} report(s) have no coordinates, so no pin.` : " ";
+  if (pts.length) map.fitBounds(pts, { padding: [30, 30], maxZoom: 8 });
+}
+
+$("rows").addEventListener("click", e => { const tr = e.target.closest("tr"); if (tr) { select(tr.dataset.id); openReport(tr.dataset.id); } });
+
+async function ask(question) {
+  $("q").value = question; $("go").disabled = true; $("go").textContent = "Thinking…";
+  try {
+    const res = await fetch("/api/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question }) });
+    const d = await res.json();
+    $("result").hidden = false;
+    $("answer").textContent = d.answer;
+    $("answer").className = d.answer.startsWith("Not in the data") ? "none" : "";
+    currentQuotes = Object.fromEntries((d.sources || []).map(s => [s.id, s.quotes]));
+    $("how").textContent = d.sources?.length ? `Based on ${d.sources.length} report(s). Click a report to read it in full.` : "";
+    $("sources").innerHTML = (d.sources || []).slice(0, 50).map(s => `<li><a data-id="${esc(s.id)}">${esc(s.id)}</a>
+      ${s.quotes.map(q => `<div>“<span class="q">${esc(q)}</span>”</div>`).join("")}</li>`).join("")
+      + ((d.sources || []).length > 50 ? `<li class="muted">…and ${d.sources.length - 50} more in the table below.</li>` : "");
+    if (d.rows?.length) show(d.rows, `${d.rows.length} matching report(s)`);
+  } catch (e) {
+    $("result").hidden = false; $("answer").textContent = "Something went wrong reaching the server. Is it running?"; $("answer").className = "none";
+  } finally { $("go").disabled = false; $("go").textContent = "Ask"; }
+}
+$("sources").addEventListener("click", e => { const a = e.target.closest("a[data-id]"); if (a) { select(a.dataset.id); openReport(a.dataset.id); } });
+$("f").addEventListener("submit", e => { e.preventDefault(); if ($("q").value.trim()) ask($("q").value.trim()); });
+$("ex").innerHTML = EXAMPLES.map(x => `<button type="button">${esc(x)}</button>`).join("");
+$("ex").addEventListener("click", e => { if (e.target.tagName === "BUTTON") ask(e.target.textContent); });
+
+fetch("/api/reports").then(r => r.json()).then(rows => show(rows, `All ${rows.length} reports`));
+</script>
+</body>
+</html>

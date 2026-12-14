@@ -1,0 +1,238 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["fastapi", "uvicorn"]
+# ///
+"""Storm Desk API + page.  Start:  uv run app.py   (or: pip install fastapi uvicorn && python app.py)
+
+How a question is answered:
+  1. The LLM (Groq) turns the question into a JSON plan: intent + filters. It never sees numbers to add up.
+  2. Python filters records.jsonl and does every count / total / max itself.
+  3. Every answer carries the report ids and the exact quotes it used; no match -> "not in the data".
+Without a key (or if Groq fails) the app falls back to plain keyword search over the report texts.
+"""
+import csv, json, re, webbrowser
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from extract import CSV, DAMAGED, EVENT_TYPES, OUT, groq
+
+HERE = Path(__file__).parent
+NUMERIC = {"deaths": "deaths", "injuries": "injuries", "property_damage_usd": "property damage ($)",
+           "hail_size_in": "hail size (inches)", "wind_speed_mph": "wind speed (mph)"}
+
+
+def load():
+    meta = {r["id"]: r for r in csv.DictReader(open(CSV, encoding="utf-8"))}
+    rows = []
+    for line in open(OUT, encoding="utf-8"):
+        rec = json.loads(line)
+        m = meta[rec["id"]]
+        rec.update(state=m["state"], county=m["county"], date=m["date"], time=m["time"], text=m["text"],
+                   lat=float(m["lat"]) if m["lat"] else None, lon=float(m["lon"]) if m["lon"] else None)
+        rows.append(rec)
+    return rows
+
+
+RECORDS = load()
+STATES = sorted({r["state"] for r in RECORDS})
+
+PLAN_PROMPT = f"""You turn an insurance underwriter's question about a set of 300 US storm reports (all from 2025) into a JSON query plan. Do not answer the question yourself.
+Each report has: id, state, county, date (YYYY-MM-DD), event_type, deaths, injuries, property_damage_usd, hail_size_in, wind_speed_mph, tornado_rating (EF0-EF5/EFU), damaged (list), and free text.
+Return JSON:
+{{"intent": "count" | "sum" | "max" | "min" | "list" | "unanswerable",
+  "field": one of {list(NUMERIC)} or null (needed for sum/max/min),
+  "event_types": subset of {EVENT_TYPES} (all types that fit, e.g. "flooding" -> Flood and Flash Flood) or [],
+  "states": subset of {STATES} or [],
+  "county": string or null,
+  "date_from": "YYYY-MM-DD" or null, "date_to": "YYYY-MM-DD" or null,
+  "tornado_ratings": like ["EF3","EF4"] or [],
+  "damaged": subset of {DAMAGED} or [],
+  "conditions": [{{"field": numeric field, "op": ">"|">="|"<"|"<="|"=", "value": number}}],
+  "keywords": words to search in the report text, ONLY for topics no field above covers (e.g. "power outage", "school"), else [],
+  "reason": short reason if unanswerable}}
+Rules: "how many reports/storms/events" -> count. "how many people died/were injured", "total" -> sum. "biggest/largest/highest/worst/most" -> max with the matching field. "show me/list/which/where" -> list.
+Use "unanswerable" when the question needs information these reports cannot hold (other years, forecasts, insurance claims, population, opinions, anything not about storm reports)."""
+
+SYNONYMS = {"died": "deaths", "killed": "deaths", "fatalities": "deaths", "injured": "injuries",
+            "hail": "hail_size_in", "wind": "wind_speed_mph", "damage": "property_damage_usd"}
+
+
+def fallback_plan(q):
+    words = [w for w in re.findall(r"[a-z]{4,}", q.lower()) if w not in
+             {"show", "reports", "report", "storms", "storm", "which", "where", "what", "were", "with", "that",
+              "there", "about", "from", "many", "list", "have", "they", "this", "were", "when", "find", "tell"}]
+    return {"intent": "list", "keywords": words, "fallback": True}
+
+
+def matches(r, p):
+    if p.get("event_types") and r["event_type"]["value"] not in p["event_types"]:
+        return False
+    if p.get("states") and r["state"] not in p["states"]:
+        return False
+    if p.get("county") and p["county"].lower() not in r["county"].lower():
+        return False
+    if p.get("date_from") and r["date"] < p["date_from"]:
+        return False
+    if p.get("date_to") and r["date"] > p["date_to"]:
+        return False
+    if p.get("tornado_ratings") and r["tornado_rating"]["value"] not in p["tornado_ratings"]:
+        return False
+    if p.get("damaged") and not {d["value"] for d in r["damaged"]} & set(p["damaged"]):
+        return False
+    for c in p.get("conditions") or []:
+        v = (r.get(c.get("field")) or {}).get("value") if c.get("field") in NUMERIC else None
+        if v is None:
+            return False
+        ops = {">": v > c["value"], ">=": v >= c["value"], "<": v < c["value"], "<=": v <= c["value"], "=": v == c["value"]}
+        if not ops.get(c.get("op"), False):
+            return False
+    return True
+
+
+def keyword_hits(r, kws):
+    """Sentences of the report text containing any keyword (word-start match, so 'flood' finds 'flooding')."""
+    sents = re.split(r"(?<=[.!?])\s+", r["text"])
+    return [s for s in sents if any(re.search(r"\b" + re.escape(k), s, re.I) for k in kws)]
+
+
+def source(r, p, field=None, kw_sents=None):
+    """The exact words from report r that made it match plan p."""
+    qs = [r[field]["quote"]] if field else []
+    if p.get("event_types") or not (field or kw_sents):
+        qs.append(r["event_type"]["quote"])
+    if p.get("tornado_ratings"):
+        qs.append(r["tornado_rating"]["quote"])
+    qs += [d["quote"] for d in r["damaged"] if d["value"] in (p.get("damaged") or [])]
+    qs += [r[c["field"]]["quote"] for c in p.get("conditions") or [] if c.get("field") in NUMERIC]
+    qs += kw_sents or []
+    return {"id": r["id"], "quotes": list(dict.fromkeys(q for q in qs if q))}
+
+
+def row(r):
+    return {"id": r["id"], "date": r["date"], "state": r["state"], "county": r["county"], "lat": r["lat"],
+            "lon": r["lon"], "event_type": r["event_type"]["value"], "summary": r["summary"], "text": r["text"],
+            **{k: r[k]["value"] for k in [*NUMERIC, "tornado_rating"]},
+            "damaged": sorted({d["value"] for d in r["damaged"]})}
+
+
+def fmt(field, v):
+    if field == "property_damage_usd":
+        return f"${v:,.0f}"
+    if field == "hail_size_in":
+        return f"{v:g} inches"
+    if field == "wind_speed_mph":
+        return f"{v:g} mph"
+    return f"{v:g}"
+
+
+def describe(p):
+    bits = []
+    if p.get("event_types"):
+        bits.append(" / ".join(p["event_types"]))
+    bits.append("reports")
+    if p.get("states"):
+        bits.append("in " + ", ".join(p["states"]))
+    if p.get("county"):
+        bits.append(f"in {p['county']} County")
+    if p.get("tornado_ratings"):
+        bits.append("rated " + "/".join(p["tornado_ratings"]))
+    if p.get("damaged"):
+        bits.append("that damaged " + " or ".join(p["damaged"]))
+    if p.get("date_from") or p.get("date_to"):
+        bits.append(f"dated {p.get('date_from') or 'start'} to {p.get('date_to') or 'end'}")
+    for c in p.get("conditions") or []:
+        bits.append(f"with {NUMERIC.get(c.get('field'), c.get('field'))} {c.get('op')} {c.get('value')}")
+    if p.get("keywords"):
+        bits.append("mentioning " + " / ".join(f'"{k}"' for k in p["keywords"]))
+    return " ".join(bits)
+
+
+def answer(question):
+    try:
+        p = json.loads(groq([{"role": "system", "content": PLAN_PROMPT}, {"role": "user", "content": question}]))
+    except Exception:  # no key, network or rate limit: still useful as a text search
+        p = fallback_plan(question)
+    intent, field, kws = p.get("intent"), p.get("field"), [k for k in p.get("keywords") or [] if k]
+    out = {"plan": p, "sources": [], "rows": []}
+    if intent == "unanswerable":
+        out["answer"] = "Not in the data. " + (p.get("reason") or "These storm reports don't cover that.")
+        return out
+
+    hits = {}
+    for r in RECORDS:
+        if matches(r, p):
+            if kws:
+                s = keyword_hits(r, kws)
+                if not s:
+                    continue
+                hits[r["id"]] = s
+            else:
+                hits[r["id"]] = None
+    sel = [r for r in RECORDS if r["id"] in hits]
+    what = describe(p)
+    note = " (keyword search only: the question parser is offline)" if p.get("fallback") else ""
+    if not sel:
+        out["answer"] = f"Not in the data: no {what} found.{note}"
+        return out
+
+    if intent in ("sum", "max", "min") and field in NUMERIC:
+        known = [r for r in sel if r[field]["value"] is not None]
+        silent = len(sel) - len(known)
+        if not known:
+            out["answer"] = f"Not in the data: none of the {len(sel)} {what} state {NUMERIC[field]}."
+            out["rows"] = [row(r) for r in sel]
+            return out
+        tail = f" {silent} other matching report(s) don't state it." if silent else ""
+        if intent == "sum":
+            total = sum(r[field]["value"] for r in known)
+            out["answer"] = f"Total {NUMERIC[field]}: {fmt(field, total)}, from {len(known)} {what} that state it.{tail}"
+            used = sorted(known, key=lambda r: -r[field]["value"])
+        else:
+            pick = (max if intent == "max" else min)(r[field]["value"] for r in known)
+            used = [r for r in known if r[field]["value"] == pick]
+            word = "Highest" if intent == "max" else "Lowest"
+            out["answer"] = (f"{word} {NUMERIC[field]} among {what}: {fmt(field, pick)} "
+                             f"({', '.join(r['id'] + ', ' + r['county'] + ', ' + r['state'] for r in used)}).{tail}")
+        out["sources"] = [source(r, p, field) for r in used]
+        out["rows"] = [row(r) for r in used]
+        return out
+
+    if intent == "count":
+        out["answer"] = f"{len(sel)} {what}.{note}"
+    else:
+        out["answer"] = f"Found {len(sel)} {what}.{note}"
+    out["sources"] = [source(r, p, kw_sents=hits[r["id"]]) for r in sel]
+    out["rows"] = [row(r) for r in sel]
+    return out
+
+
+app = FastAPI(title="Storm Desk")
+
+
+class Ask(BaseModel):
+    question: str
+
+
+@app.post("/api/ask")
+def ask(body: Ask):
+    q = body.question.strip()[:500]
+    return answer(q) if q else {"answer": "Type a question first.", "sources": [], "rows": []}
+
+
+@app.get("/api/reports")
+def reports():
+    return [row(r) for r in RECORDS]
+
+
+@app.get("/")
+def index():
+    return FileResponse(HERE / "static" / "index.html")
+
+
+if __name__ == "__main__":
+    import uvicorn
+    webbrowser.open("http://127.0.0.1:8000")
+    uvicorn.run(app, host="127.0.0.1", port=8000)
