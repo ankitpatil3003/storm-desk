@@ -10,7 +10,7 @@ How a question is answered:
   3. Every answer carries the report ids and the exact quotes it used; no match -> "not in the data".
 Without a key (or if Groq fails) the app falls back to plain keyword search over the report texts.
 """
-import csv, json, re, webbrowser
+import csv, datetime, json, re, webbrowser
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -52,8 +52,10 @@ Return JSON:
   "damaged": subset of {DAMAGED} or [],
   "conditions": [{{"field": numeric field, "op": ">"|">="|"<"|"<="|"=", "value": number}}],
   "keywords": words to search in the report text, ONLY for topics no field above covers (e.g. "power outage", "school"), else [],
+  "group_by": "state" | "county" | "event_type" | "month" | null,
   "reason": short reason if unanswerable}}
 Rules: "how many reports/storms/events" -> count. "how many people died/were injured", "total" -> sum. "biggest/largest/highest/worst/most" -> max with the matching field. "show me/list/which/where" -> list.
+"Which state/county/type/month had the most X" or "X per state" -> group_by that, with intent count (number of reports) or sum (people/dollars, with field).
 Use "unanswerable" when the question needs information these reports cannot hold (other years, forecasts, insurance claims, population, opinions, anything not about storm reports)."""
 
 SYNONYMS = {"died": "deaths", "killed": "deaths", "fatalities": "deaths", "injured": "injuries",
@@ -170,6 +172,38 @@ def describe(p):
     return "all reports" if bits == ["reports"] else " ".join(bits)
 
 
+GROUPS = {"state": lambda r: r["state"], "county": lambda r: f"{r['county']}, {r['state']}",
+          "event_type": lambda r: r["event_type"]["value"] or "Unknown", "month": lambda r: datetime.date.fromisoformat(r["date"]).strftime("%B %Y")}
+
+
+def grouped(p, sel, field, what, out):
+    """Rank groups by number of reports, or by the total of `field`. Ties at the top are all named."""
+    key, totals, members = GROUPS[p["group_by"]], {}, {}
+    for r in sel:
+        v = 1 if field is None else r[field]["value"]
+        if v is None:
+            continue
+        g = key(r)
+        totals[g] = totals.get(g, 0) + v
+        members.setdefault(g, []).append(r)
+    if not totals:
+        out["answer"] = f"Not in the data: none of the {what} state {NUMERIC[field]}."
+        return out
+    ranked = sorted(totals.items(), key=lambda kv: -kv[1])
+    top = [g for g, v in ranked if v == ranked[0][1]]
+    unit = (lambda v: f"{v} report{'s' if v != 1 else ''}") if field is None else (lambda v: f"{fmt(field, v)} {NUMERIC[field].split(' (')[0]}" if field != "property_damage_usd" else fmt(field, v))
+    label = {"state": "State", "county": "County", "event_type": "Event type", "month": "Month"}[p["group_by"]]
+    scope = "" if what == "all reports" else f" in {what}"
+    measure = (what.replace("all ", "") if field is None else NUMERIC[field].split(" (")[0] + scope)
+    out["answer"] = (f"{label} with the most {measure}: {' and '.join(top)} ({unit(ranked[0][1])}). "
+                     f"Next: " + ", ".join(f"{g} ({unit(v)})" for g, v in ranked[len(top):len(top) + 4]) + ".").replace(" Next: .", "")
+    used = [r for g in top for r in members[g]]
+    out["sources"] = [source(r, p, field) for r in used]
+    out["rows"] = [row(r) for r in used]
+    out["groups"] = [{"group": g, "value": v} for g, v in ranked]
+    return out
+
+
 def answer(question):
     try:
         p = json.loads(groq([{"role": "system", "content": PLAN_PROMPT}, {"role": "user", "content": question}]))
@@ -219,6 +253,9 @@ def answer(question):
     if not sel:
         out["answer"] = f"Not in the data: no {what} found.{note}"
         return out
+
+    if p.get("group_by") in GROUPS and intent in ("count", "sum", "max", "list"):
+        return grouped(p, sel, field if field in NUMERIC and intent != "count" else None, what, out)
 
     if intent in ("sum", "max", "min") and field in NUMERIC:
         known = [r for r in sel if r[field]["value"] is not None]

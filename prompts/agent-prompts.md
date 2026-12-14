@@ -35,3 +35,9 @@ Verbatim, in order. The LLM prompts used by the app itself live in `extract.py` 
 
    "Show me" damage questions now also search the report text; text-only hits are listed separately as "mentions"
    (lowercase words only, so "Texas Tech University" or "School Road" don't count). Count questions stay on records.
+
+7. > fix all before i start recording also, give me a recording script and what to do on the app homepage
+
+   Added group-by ranking ("Which state had the most tornadoes?" -> Texas and Illinois, 6 each) computed in Python.
+   Did not re-run the qwen half on gpt-oss: only 33 of 100 daily requests left, needed for the demo.
+   New honest gap for the video: path length is in the text but not an extracted field.

@@ -28,6 +28,6 @@ Rebuild the records with `python extract.py` (needs the key only for reports tha
 
 ## Known gaps and what I'd do next
 
-1. "Group by" questions ("Which state had the most tornadoes?") just list the matching reports; next, add a `group_by` to the query plan and count per state/county in Python.
-2. Records came from two models (free daily quota), so quality may differ slightly; next, re-run the qwen half on gpt-oss-120b and diff the two.
-3. Auto-check records against a hand-labelled sample of ~30 reports, to measure accuracy per field instead of spot-checking.
+1. Facts outside the record fields can't be computed: "Which tornado had the longest path?" says "Not in the data", though many reports state path length. Next: add `path_length_mi` / `path_width_yd` to extraction, same value + quote rule.
+2. Records came from two models because of the free daily quota (gpt-oss-120b: SD-0001 to SD-0161, qwen3.8-27b: the rest). Next: re-run the qwen half on gpt-oss-120b and diff the two.
+3. Accuracy is spot-checked, not measured. Next: hand-label ~30 reports and score every field automatically.
