@@ -24,4 +24,4 @@ To let the app understand free-form questions, put a free Groq key in `.env` (co
 | `test_extract.py` | `python test_extract.py` checks quote verification and number parsing |
 | `PLAN.md`, `prompts/` | The plan and the prompts I gave my AI agent |
 
-Rebuild the records with `python extract.py` (needs the key only for reports that aren't cached yet).
+Rebuild the records with `python extract.py` (needs the key only for reports that aren't cached yet). Models: `openai/gpt-oss-120b` first, falling back to `qwen/qwen3.8-27b` when its free daily quota runs out.

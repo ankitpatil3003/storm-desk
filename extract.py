@@ -33,9 +33,9 @@ WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "sev
 NUM = r"\b(\d+/\d+|\d+(?:,\d{3})*(?:\.\d+)?|" + "|".join(WORD_NUM) + r")"
 
 PROMPT = """You extract facts from NOAA storm reports. Reply with JSON: {"records": [ ... ]}, one object per report, each starting with "id" (copied from the input).
-Each field is {"value": ..., "quote": ...}. "quote" = the shortest span copied EXACTLY, character for character, from that report that states the value. If the report does not state it, value and quote are both null. Never guess or infer from typical events.
+Each field is {"value": ..., "quote": ...}. "quote" = the shortest span copied EXACTLY, character for character, from that report that states the value. A quote is ONE contiguous span: never use "..." or join separate pieces. If the report does not state it, value and quote are both null. Never guess or infer from typical events.
 Fields:
-- event_type: exactly one of %s (never any other label). Quote the words that show the type. Pick the event the report is mainly about, using NOAA meanings:
+- event_type: exactly one of %s (never any other label), and never null: every report is one of these types. Quote the words that show what happened (e.g. "A broken power pole was reported" for wind damage). Pick the event the report is mainly about, using NOAA meanings:
   Thunderstorm Wind = damaging/severe winds from thunderstorms (downburst, outflow, squall line, "severe wind event" in warm season, gusts with storms);
   Wind damage or gusts from late spring to early autumn (or at night, or with any storm mention) is almost always Thunderstorm Wind; use High/Strong Wind only when the wind clearly is not from thunderstorms;
   High Wind = non-thunderstorm (pressure-gradient, winter, mountain) winds of 58 mph or more; Strong Wind = non-thunderstorm wind below 58 mph that caused damage;
@@ -89,6 +89,8 @@ def to_num(s):
 
 def parse_money(q):
     m = re.search(r"\$\s*(\d[\d,]*(?:\.\d+)?)\s*(million|thousand|billion|[KMB]\b)?", q, re.I)
+    if not m and re.search(r"damage|cost|loss", q, re.I):  # "damage estimates exceeded 5 million"
+        m = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*(million|billion|thousand)\b", q, re.I)
     if not m:
         return None
     mult = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "b": 1e9, "billion": 1e9}
@@ -128,13 +130,14 @@ def parse_count(field, v, q):
         v = int(v)
     except (TypeError, ValueError):
         return None
-    if v < 0 or (v == 0 and not (re.search(r"\b(no|none|zero|not|without|nor)\b", q, re.I)
+    if v < 0 or (v == 0 and not (re.search(r"\b(no|none|zero|not|without|nor|0)\b", q, re.I)
                                  and re.search(ZERO_TOPIC[field], q, re.I))):
         return None
     return v
 
 
 NULL = {"value": None, "quote": None}
+ALIASES = {"extreme heat": "Excessive Heat", "thunderstorm winds": "Thunderstorm Wind", "wind chill": "Extreme Cold/Wind Chill"}
 
 
 def build_record(rid, text, raw):
@@ -145,7 +148,8 @@ def build_record(rid, text, raw):
         v = None
         if q:
             if f == "event_type":
-                v = next((t for t in EVENT_TYPES if t.lower() == str(pair.get("value")).lower()), None)
+                name = ALIASES.get(str(pair.get("value")).lower(), str(pair.get("value")))
+                v = next((t for t in EVENT_TYPES if t.lower() == name.lower()), None)
             elif f in ("deaths", "injuries"):
                 v = parse_count(f, pair.get("value"), q)
             elif f == "property_damage_usd":
@@ -183,11 +187,22 @@ USAGE = [0]  # tokens used this run, to compare against the free daily limit
 
 
 def groq(messages, json_mode=True):
+    """Call Groq; when a model's free daily quota is used up, fall back to the next model."""
     load_env()
+    models = [os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"), "qwen/qwen3.8-27b"]
+    for i, model in enumerate(dict.fromkeys(models)):
+        try:
+            return _groq(model, messages, json_mode)
+        except RuntimeError as e:
+            if "per day" not in str(e) or i == len(set(models)) - 1:
+                raise
+
+
+def _groq(model, messages, json_mode):
     key = os.environ.get("GROQ_API_KEY")
     if not key:
         raise RuntimeError("GROQ_API_KEY missing: put it in .env (see README)")
-    body = {"model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"), "messages": messages, "temperature": 0,
+    body = {"model": model, "messages": messages, "temperature": 0,
             "max_completion_tokens": 8000}
     if body["model"].startswith("openai/gpt-oss"):
         body["reasoning_effort"] = os.environ.get("GROQ_REASONING", "medium")
@@ -227,7 +242,12 @@ def ask_llm(chunk):
         half = len(chunk) // 2
         return {**ask_llm(chunk[:half]), **ask_llm(chunk[half:])}
     # a record cut off mid-way (no summary) is not kept, so a re-run asks again
-    got = {r.get("id"): r for r in out.get("records", []) if isinstance(r, dict) and "summary" in r}
+    got = {}
+    for r in out.get("records", []):
+        rid = r.get("id") if isinstance(r, dict) else None
+        rid = rid.get("value") if isinstance(rid, dict) else rid  # model sometimes wraps the id too
+        if isinstance(rid, str) and "summary" in r:
+            got[rid] = r
     if len(chunk) == 1 and not got and out.get("records"):  # single report: id may be left out
         got = {chunk[0]["id"]: out["records"][0]}
     return {r["id"]: got[r["id"]] for r in chunk if r["id"] in got}
@@ -241,6 +261,17 @@ def main(batch=4, limit=None):
         cache.update(ask_llm(todo[i:i + batch]))
         CACHE.write_text(json.dumps(cache, indent=1), encoding="utf-8")
         print(f"LLM {min(i + batch, len(todo))}/{len(todo)}")
+    # repair pass: model chose an event type but gave no usable quote -> ask only for the quote
+    for r in reports:
+        et = cache.get(r["id"], {}).get("event_type")
+        name = et.get("value") if isinstance(et, dict) else et
+        if isinstance(name, str) and name and not (isinstance(et, dict) and find_quote(et.get("quote"), r["text"])):
+            q = json.loads(groq([{"role": "user", "content":
+                f'Report:\n{r["text"]}\n\nThis report is classified as "{name}". Copy the shortest contiguous span, '
+                f'EXACTLY as written in the report, that shows this (what happened). Reply JSON {{"quote": "..."}}.'}]))
+            cache[r["id"]]["event_type"] = {"value": name, "quote": q.get("quote")}
+            CACHE.write_text(json.dumps(cache, indent=1), encoding="utf-8")
+            print(f"  event type quote for {r['id']}: {q.get('quote')!r}"[:150])
     missing = [r["id"] for r in reports if r["id"] not in cache]
     if missing:
         print("not extracted yet (re-run):", missing)

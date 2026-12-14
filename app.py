@@ -101,13 +101,14 @@ def keyword_hits(r, kws):
 def source(r, p, field=None, kw_sents=None):
     """The exact words from report r that made it match plan p."""
     qs = [r[field]["quote"]] if field else []
-    if p.get("event_types") or not (field or kw_sents):
+    if p.get("event_types"):
         qs.append(r["event_type"]["quote"])
     if p.get("tornado_ratings"):
         qs.append(r["tornado_rating"]["quote"])
     qs += [d["quote"] for d in r["damaged"] if d["value"] in (p.get("damaged") or [])]
     qs += [r[c["field"]]["quote"] for c in p.get("conditions") or [] if c.get("field") in NUMERIC]
     qs += kw_sents or []
+    qs = [q for q in qs if q] or [r["event_type"]["quote"]]  # nothing filtered on: show what kind of event it was
     return {"id": r["id"], "quotes": list(dict.fromkeys(q for q in qs if q))}
 
 
@@ -147,7 +148,7 @@ def describe(p):
         bits.append(f"with {NUMERIC.get(c.get('field'), c.get('field'))} {c.get('op')} {c.get('value')}")
     if p.get("keywords"):
         bits.append("mentioning " + " / ".join(f'"{k}"' for k in p["keywords"]))
-    return " ".join(bits)
+    return "all reports" if bits == ["reports"] else " ".join(bits)
 
 
 def answer(question):
@@ -185,10 +186,10 @@ def answer(question):
             out["answer"] = f"Not in the data: none of the {len(sel)} {what} state {NUMERIC[field]}."
             out["rows"] = [row(r) for r in sel]
             return out
-        tail = f" {silent} other matching report(s) don't state it." if silent else ""
+        tail = f" The other {silent} don't mention {NUMERIC[field].split(' (')[0]}." if silent else ""
         if intent == "sum":
             total = sum(r[field]["value"] for r in known)
-            out["answer"] = f"Total {NUMERIC[field]}: {fmt(field, total)}, from {len(known)} {what} that state it.{tail}"
+            out["answer"] = f"Total {NUMERIC[field]}: {fmt(field, total)}, from {len(known)} {what.replace('all ', '')} that state it.{tail}"
             used = sorted(known, key=lambda r: -r[field]["value"])
         else:
             pick = (max if intent == "max" else min)(r[field]["value"] for r in known)
@@ -204,6 +205,8 @@ def answer(question):
         out["answer"] = f"{len(sel)} {what}.{note}"
     else:
         out["answer"] = f"Found {len(sel)} {what}.{note}"
+    if len(sel) == 1:
+        out["answer"] = out["answer"].replace(" reports", " report", 1)
     out["sources"] = [source(r, p, kw_sents=hits[r["id"]]) for r in sel]
     out["rows"] = [row(r) for r in sel]
     return out

@@ -13,3 +13,16 @@ Verbatim, in order. The LLM prompts used by the app itself live in `extract.py` 
 3. > key added in .env, run the extraction
 
    Default model was gone from Groq (404); agent listed the key's models and switched to `openai/gpt-oss-120b` (reasoning effort low).
+
+4. > how far along is the extraction  /  > ok let me know when it finishes  /  > how far is it now?
+
+   Status checks while the run worked. What the agent did meanwhile, from the results:
+   - First 32-report trial: hail labelled Thunderstorm Wind, truncated batches. Fixed with NOAA type definitions in the
+     prompt, report date/state as context, batches of 4, only complete records cached, bad-JSON batches split and retried.
+   - Hit gpt-oss-120b's free daily limit (200k tokens) at 161/300; finished on qwen/qwen3.8-27b. `groq()` now falls
+     back to qwen automatically on a daily-limit error.
+   - 15 records had no event type (qwen returned a bare string). Added a repair pass that asks only for the exact quote.
+   - Code-side fixes from dropped values: "0 fatalities" counts as an explicit zero, "Extreme Heat" -> Excessive Heat,
+     "damage ... 5 million" without "$" parses.
+   - Spot-checked 20 random records against the text; tested 10 questions end to end (incl. "insurance claims" and
+     "storms in 2019" -> "Not in the data").

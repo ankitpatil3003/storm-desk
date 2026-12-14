@@ -39,4 +39,7 @@ assert parse_money("$25K") == 25_000
 assert parse_rating("rated EF-U (Unknown)") == "EFU"
 assert parse_rating("An EF-2 tornado") == "EF2"
 assert find_quote("made up words", ZOO) is None
+
+assert parse_money("Damage estimates may have exceeded 5 million") == 5_000_000
+assert parse_money("5 million people") is None
 print("ok")
