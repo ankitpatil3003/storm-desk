@@ -32,10 +32,19 @@ WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "sev
             "nine": 9, "ten": 10, "half": .5, "a half": .5}
 NUM = r"\b(\d+/\d+|\d+(?:,\d{3})*(?:\.\d+)?|" + "|".join(WORD_NUM) + r")"
 
-PROMPT = """You extract facts from NOAA storm reports. Reply with JSON: {"records": [ ... ]}, one object per report, same ids.
+PROMPT = """You extract facts from NOAA storm reports. Reply with JSON: {"records": [ ... ]}, one object per report, each starting with "id" (copied from the input).
 Each field is {"value": ..., "quote": ...}. "quote" = the shortest span copied EXACTLY, character for character, from that report that states the value. If the report does not state it, value and quote are both null. Never guess or infer from typical events.
 Fields:
-- event_type: closest of %s. Quote the words that show the type.
+- event_type: exactly one of %s (never any other label). Quote the words that show the type. Pick the event the report is mainly about, using NOAA meanings:
+  Thunderstorm Wind = damaging/severe winds from thunderstorms (downburst, outflow, squall line, "severe wind event" in warm season, gusts with storms);
+  Wind damage or gusts from late spring to early autumn (or at night, or with any storm mention) is almost always Thunderstorm Wind; use High/Strong Wind only when the wind clearly is not from thunderstorms;
+  High Wind = non-thunderstorm (pressure-gradient, winter, mountain) winds of 58 mph or more; Strong Wind = non-thunderstorm wind below 58 mph that caused damage;
+  Hail = report is about hail (even if it also caused injuries or damage); Tornado = tornado/landspout/waterspout on land;
+  Flash Flood = rapid flooding within hours of heavy rain (water rescues, washed-out roads, street/creek flooding); Flood = slower river/stream above flood stage or prolonged flooding;
+  Heavy Rain = rainfall amounts without flood impacts; Coastal Flood = tidal/surge flooding at the coast; Debris Flow = mudslide/landslide/rockslide;
+  Heavy Snow = snow totals; Winter Storm = mixed snow/sleet/ice event with impacts; Blizzard = blowing snow with very low visibility and strong winds; Ice Storm = freezing rain/ice accretion;
+  Excessive Heat = heat that killed or hurt people or extreme heat warnings; Heat = above-normal heat otherwise; Extreme Cold/Wind Chill = dangerous cold or wind chill;
+  Wildfire = wildfire/brush fire; Lightning = lightning strike damage or injury; Rip Current = rip current drownings/rescues.
 - deaths: integer, people killed (drowned, fatalities, pronounced dead...). 0 only if the report explicitly says no deaths/fatalities. "No injuries" says nothing about deaths.
 - injuries: integer, people injured. 0 only if the report explicitly says no injuries.
 - property_damage_usd: number, only if a dollar amount of damage/cost is written. Quote must contain the amount.
@@ -136,7 +145,7 @@ def build_record(rid, text, raw):
         v = None
         if q:
             if f == "event_type":
-                v = pair.get("value") if pair.get("value") in EVENT_TYPES else None
+                v = next((t for t in EVENT_TYPES if t.lower() == str(pair.get("value")).lower()), None)
             elif f in ("deaths", "injuries"):
                 v = parse_count(f, pair.get("value"), q)
             elif f == "property_damage_usd":
@@ -155,7 +164,9 @@ def build_record(rid, text, raw):
             seen.add((d["value"], q))
             dmg.append({"value": d["value"], "quote": q})
     rec["damaged"] = dmg
-    rec["summary"] = (raw.get("summary") or "").strip() or None
+    summ = raw.get("summary")
+    summ = summ.get("value") if isinstance(summ, dict) else summ  # model sometimes wraps it like the other fields
+    rec["summary"] = summ.strip() if isinstance(summ, str) and summ.strip() else None
     return rec
 
 
@@ -168,12 +179,18 @@ def load_env():
                 os.environ.setdefault(k.strip(), v.strip().strip('"'))
 
 
+USAGE = [0]  # tokens used this run, to compare against the free daily limit
+
+
 def groq(messages, json_mode=True):
     load_env()
     key = os.environ.get("GROQ_API_KEY")
     if not key:
         raise RuntimeError("GROQ_API_KEY missing: put it in .env (see README)")
-    body = {"model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"), "messages": messages, "temperature": 0}
+    body = {"model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"), "messages": messages, "temperature": 0,
+            "max_completion_tokens": 8000}
+    if body["model"].startswith("openai/gpt-oss"):
+        body["reasoning_effort"] = os.environ.get("GROQ_REASONING", "medium")
     if json_mode:
         body["response_format"] = {"type": "json_object"}
     req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", json.dumps(body).encode(),
@@ -182,7 +199,9 @@ def groq(messages, json_mode=True):
     for attempt in range(6):
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
-                return json.loads(r.read())["choices"][0]["message"]["content"]
+                d = json.loads(r.read())
+                USAGE[0] += d.get("usage", {}).get("total_tokens", 0)
+                return d["choices"][0]["message"]["content"]
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")
             if e.code == 429 and "per day" not in msg:
@@ -194,18 +213,32 @@ def groq(messages, json_mode=True):
     raise RuntimeError("Groq kept rate-limiting; re-run later (progress is cached)")
 
 
-def main(batch=8):
+def ask_llm(chunk):
+    """Raw model output per id. A batch the model botches (bad JSON) is retried in halves, down to one report."""
+    user = "\n\n".join(f"id: {r['id']}\nstate: {r['state']}, date: {r['date']}\nreport: {r['text']}" for r in chunk)
+    try:
+        out = json.loads(groq([{"role": "system", "content": PROMPT}, {"role": "user", "content": user}]))
+    except (RuntimeError, json.JSONDecodeError) as e:
+        if "json_validate_failed" not in str(e) and not isinstance(e, json.JSONDecodeError):
+            raise
+        if len(chunk) == 1:
+            print(f"  model could not produce JSON for {chunk[0]['id']}; skipped")
+            return {}
+        half = len(chunk) // 2
+        return {**ask_llm(chunk[:half]), **ask_llm(chunk[half:])}
+    # a record cut off mid-way (no summary) is not kept, so a re-run asks again
+    got = {r.get("id"): r for r in out.get("records", []) if isinstance(r, dict) and "summary" in r}
+    if len(chunk) == 1 and not got and out.get("records"):  # single report: id may be left out
+        got = {chunk[0]["id"]: out["records"][0]}
+    return {r["id"]: got[r["id"]] for r in chunk if r["id"] in got}
+
+
+def main(batch=4, limit=None):
     reports = load_reports()
     cache = json.loads(CACHE.read_text(encoding="utf-8")) if CACHE.exists() else {}
-    todo = [r for r in reports if r["id"] not in cache]
+    todo = [r for r in reports[:limit] if r["id"] not in cache]
     for i in range(0, len(todo), batch):
-        chunk = todo[i:i + batch]
-        user = "\n\n".join(f"id: {r['id']}\nreport: {r['text']}" for r in chunk)
-        out = json.loads(groq([{"role": "system", "content": PROMPT}, {"role": "user", "content": user}]))
-        got = {r.get("id"): r for r in out.get("records", []) if isinstance(r, dict)}
-        for r in chunk:
-            if r["id"] in got:
-                cache[r["id"]] = got[r["id"]]
+        cache.update(ask_llm(todo[i:i + batch]))
         CACHE.write_text(json.dumps(cache, indent=1), encoding="utf-8")
         print(f"LLM {min(i + batch, len(todo))}/{len(todo)}")
     missing = [r["id"] for r in reports if r["id"] not in cache]
@@ -217,13 +250,15 @@ def main(batch=8):
             if r["id"] in cache:
                 raw = cache[r["id"]]
                 rec = build_record(r["id"], r["text"], raw)
-                dropped += sum(1 for k in FIELDS if (raw.get(k) or {}).get("value") is not None and rec[k]["value"] is None)
+                dropped += sum(1 for k in FIELDS if isinstance(raw.get(k), dict) and raw[k].get("value") is not None
+                               and rec[k]["value"] is None)
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    print(f"tokens used this run: {USAGE[0]}")
     print(f"wrote {OUT.name}; {dropped} model values dropped (quote not verbatim or value not in quote)")
 
 
 if __name__ == "__main__":
     try:
-        main()
+        main(limit=int(sys.argv[1]) if len(sys.argv) > 1 else None)  # e.g. `python extract.py 32` to try a prompt
     except RuntimeError as e:
         sys.exit(str(e))

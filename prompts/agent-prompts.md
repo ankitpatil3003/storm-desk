@@ -9,3 +9,7 @@ Verbatim, in order. The LLM prompts used by the app itself live in `extract.py` 
 2. > Start the plan
 
    Chose Groq free tier (asked by agent) for event type / damaged / summary; numbers parsed by code.
+
+3. > key added in .env, run the extraction
+
+   Default model was gone from Groq (404); agent listed the key's models and switched to `openai/gpt-oss-120b` (reasoning effort low).
