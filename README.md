@@ -25,3 +25,9 @@ To let the app understand free-form questions, put a free Groq key in `.env` (co
 | `PLAN.md`, `prompts/` | The plan and the prompts I gave my AI agent |
 
 Rebuild the records with `python extract.py` (needs the key only for reports that aren't cached yet). Models: `openai/gpt-oss-120b` first, falling back to `qwen/qwen3.8-27b` when its free daily quota runs out.
+
+## Known gaps and what I'd do next
+
+1. Topics not captured as fields (e.g. "school damage", "power outages") only match the `damaged` category; next, also search the report text and merge the two.
+2. Records came from two models (free daily quota), so quality may differ slightly; next, re-run the qwen half on gpt-oss-120b and diff the two.
+3. Auto-check records against a hand-labelled sample of ~30 reports, to measure accuracy per field instead of spot-checking.
