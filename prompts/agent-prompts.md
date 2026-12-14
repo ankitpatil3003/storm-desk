@@ -26,3 +26,12 @@ Verbatim, in order. The LLM prompts used by the app itself live in `extract.py` 
      "damage ... 5 million" without "$" parses.
    - Spot-checked 20 random records against the text; tested 10 questions end to end (incl. "insurance claims" and
      "storms in 2019" -> "Not in the data").
+
+5. > next step  /  > yes  (push to GitHub)
+
+   Agent checked the README one-command start (`uv run app.py`), added "known gaps", pushed after asking.
+
+6. > fix the school damage search before I record
+
+   "Show me" damage questions now also search the report text; text-only hits are listed separately as "mentions"
+   (lowercase words only, so "Texas Tech University" or "School Road" don't count). Count questions stay on records.

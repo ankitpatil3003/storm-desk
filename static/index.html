@@ -144,7 +144,7 @@ async function ask(question) {
     $("answer").className = d.answer.startsWith("Not in the data") ? "none" : "";
     currentQuotes = Object.fromEntries((d.sources || []).map(s => [s.id, s.quotes]));
     $("how").textContent = d.sources?.length ? `Based on ${d.sources.length} report(s). Click a report to read it in full.` : "";
-    $("sources").innerHTML = (d.sources || []).slice(0, 50).map(s => `<li><a data-id="${esc(s.id)}">${esc(s.id)}</a>
+    $("sources").innerHTML = (d.sources || []).slice(0, 50).map(s => `<li><a data-id="${esc(s.id)}">${esc(s.id)}</a>${s.mention ? ' <span class="muted">· only mentioned in the text, not recorded as damage</span>' : ""}
       ${s.quotes.map(q => `<div>“<span class="q">${esc(q)}</span>”</div>`).join("")}</li>`).join("")
       + ((d.sources || []).length > 50 ? `<li class="muted">…and ${d.sources.length - 50} more in the table below.</li>` : "");
     if (d.rows?.length) show(d.rows, `${d.rows.length} matching report(s)`);

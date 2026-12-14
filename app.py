@@ -92,6 +92,25 @@ def matches(r, p):
     return True
 
 
+# words that point to each damage category in the report text (for "show me" questions)
+DAMAGE_WORDS = {"schools": ["school", "university", "college", "campus"], "churches": ["church"],
+                "homes": ["home", "house", "residence"], "mobile homes": ["mobile home", "manufactured home", "trailer"],
+                "businesses": ["business", "store", "restaurant", "motel", "hotel"],
+                "farm buildings": ["barn", "outbuilding", "grain bin", "silo"], "vehicles": ["vehicle", "car", "truck"],
+                "trees": ["tree"], "power lines": ["power line", "powerline", "power pole", "utility pole", "power outage"],
+                "roads": ["road", "highway", "interstate"], "bridges": ["bridge"], "crops": ["crop", "corn", "wheat", "cotton"],
+                "boats": ["boat"]}
+STREET = r"(?!\w*\s+(?:Road|Rd|Street|St|Lane|Ln|Drive|Dr|Avenue|Ave)\b)"  # "School Road" is a name, not a school
+
+
+def mention_hits(r, words):
+    """Sentences that mention any of `words` as a common noun: lowercase ("schools were closed"), or capitalised only
+    at the start of a sentence. "Texas Tech University" or "High School Hill" are names, not damage."""
+    sents = re.split(r"(?<=[.!?])\s+", r["text"])
+    pats = [re.compile(r"(?:\b" + re.escape(w) + r"|^" + re.escape(w.capitalize()) + r")" + STREET) for w in words]
+    return [s for s in sents if any(pt.search(s) for pt in pats)]
+
+
 def keyword_hits(r, kws):
     """Sentences of the report text containing any keyword (word-start match, so 'flood' finds 'flooding')."""
     sents = re.split(r"(?<=[.!?])\s+", r["text"])
@@ -175,6 +194,28 @@ def answer(question):
     sel = [r for r in RECORDS if r["id"] in hits]
     what = describe(p)
     note = " (keyword search only: the question parser is offline)" if p.get("fallback") else ""
+
+    # "show me" + damage type: also search the report texts, but report those matches separately
+    mentions = []
+    if intent == "list" and p.get("damaged"):
+        words = [w for d in p["damaged"] for w in DAMAGE_WORDS.get(d, [])]
+        loose = {**p, "damaged": []}
+        for r in RECORDS:
+            if r["id"] not in hits and matches(r, loose):
+                ms = mention_hits(r, words) if words else []
+                if ms and (not kws or keyword_hits(r, kws)):
+                    mentions.append((r, ms))
+    if mentions:
+        topic = " or ".join(p["damaged"])
+        found = f"{len(sel)} {what}" if sel else f"No reports record damage to {topic}"
+        out["answer"] = (f"{found}. {len(mentions)} more mention {topic} in the text "
+                         f"(listed after them; read the highlighted words to judge).{note}")
+        out["sources"] = [source(r, p, kw_sents=hits[r["id"]]) for r in sel] + [{"id": r["id"], "quotes": ms, "mention": True} for r, ms in mentions]
+        out["rows"] = [row(r) for r in sel] + [row(r) for r, _ in mentions]
+        if len(sel) == 1:
+            out["answer"] = out["answer"].replace(" reports", " report", 1)
+        return out
+
     if not sel:
         out["answer"] = f"Not in the data: no {what} found.{note}"
         return out

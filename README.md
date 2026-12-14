@@ -21,13 +21,13 @@ To let the app understand free-form questions, put a free Groq key in `.env` (co
 | `records.jsonl` | One record per report: value + quote for each field, null when the report is silent |
 | `app.py` | FastAPI app. The LLM only turns the question into a JSON filter; Python does every count, total and max, and attaches the source ids and quotes. If nothing matches, or the data can't answer, it says "Not in the data". |
 | `static/index.html` | The page: question box, answer with sources, table, map (no pin for reports without coordinates) |
-| `test_extract.py` | `python test_extract.py` checks quote verification and number parsing |
+| `test_extract.py`, `test_app.py` | `python test_extract.py` checks quote verification and number parsing; `python test_app.py` the text-mention rule |
 | `PLAN.md`, `prompts/` | The plan and the prompts I gave my AI agent |
 
 Rebuild the records with `python extract.py` (needs the key only for reports that aren't cached yet). Models: `openai/gpt-oss-120b` first, falling back to `qwen/qwen3.8-27b` when its free daily quota runs out.
 
 ## Known gaps and what I'd do next
 
-1. Topics not captured as fields (e.g. "school damage", "power outages") only match the `damaged` category; next, also search the report text and merge the two.
+1. "Group by" questions ("Which state had the most tornadoes?") just list the matching reports; next, add a `group_by` to the query plan and count per state/county in Python.
 2. Records came from two models (free daily quota), so quality may differ slightly; next, re-run the qwen half on gpt-oss-120b and diff the two.
 3. Auto-check records against a hand-labelled sample of ~30 reports, to measure accuracy per field instead of spot-checking.
